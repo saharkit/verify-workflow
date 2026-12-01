@@ -48,7 +48,7 @@ def test_self_test_identity_and_draft_composition():
     assert 'converted_to_draft' in workflow[True]['pull_request']['types']
     assert workflow['jobs']['verify']['uses'] == './.github/workflows/verify.yml'
     text = (ROOT / '.github/workflows/self-test.yml').read_text()
-    for required in ('--signer-workflow', '--signer-digest', 'certificate.extensions.buildConfigURI', 'checks.listForRef', 'check.conclusion === verdict.result'):
+    for required in ('--signer-workflow', '--signer-digest', 'certificate.buildConfigURI === expectedCaller', 'certificate.buildSignerURI === expectedSigner', 'checks.listForRef', 'check.conclusion === verdict.result'):
         assert required in text
     assert 'draft ==' not in text and '!github.event.pull_request.draft' not in text
 
@@ -67,4 +67,5 @@ def test_failed_command_publishes_failure_evidence():
     assert "process.env.CANARY_JOB_RESULT !== 'failure'" in script
     assert 'verdict.result !== process.env.EXPECTED_RESULT' in script
     assert 'check.conclusion === verdict.result' in script
-    assert 'certificate.extensions.buildConfigURI' in script
+    assert 'certificate.buildConfigURI === expectedCaller' in script
+    assert 'certificate.buildSignerURI === expectedSigner' in script
