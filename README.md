@@ -25,11 +25,17 @@ The command runs against the exact PR head, including for draft PRs, with a
 60-minute job limit. The command is intentionally executable caller input.
 
 The `result` output is `success` or `failure`. `verify-verdict.json` in the
-`verify-verdict` artifact contains schema version, repository, PR number, head
+`verify-verdict-<scope>` artifact contains schema version, repository, PR number, head
 SHA, SHA256 of the exact UTF-8 command, scope, result, run ID and attempt.
 A failed command still produces evidence and a failing fixed check named
-`verify`, then fails the job. Setup/cancellation/infrastructure failures do not
+`verify`; the execution job remains failed. Setup/cancellation/infrastructure failures do not
 promise a verdict. Require the workflow job as well as the fixed check.
+
+The execution job has only read permission and no OIDC permission. A separate
+GitHub-hosted evidence job never checks out or executes PR code. It constructs
+metadata from the event and takes the result from the completed execution job,
+without consuming execution-job files or outputs. Use ephemeral caller runners
+to prevent PR code persisting into later jobs on caller infrastructure.
 
 The verdict is attested inside the reusable workflow using OIDC. Consumers must
 verify its digest, signer workflow and signer commit, caller build config,
@@ -39,7 +45,10 @@ not a guarantee that a caller-selected command is meaningful. See
 
 The self-test caller verifies the certificate signer at the workflow commit,
 caller build config and matching check through GitHub. It runs full verification
-on draft PRs. Fork PR tokens normally lack write/OIDC permissions: these runs
+on draft PRs. An intentional failing-command canary is also inspected for an
+attested failure verdict and matching check even though its execution job fails.
+The canary makes the self-test run fail intentionally; require its `inspect`
+matrix rather than the canary job when assessing the self-test. Fork PR tokens normally lack write/OIDC permissions: these runs
 fail closed; use an appropriately authorized caller venue. Do not use
 `pull_request_target` to execute untrusted PR code with privileged credentials.
 This repository holds no engine code, client registry or credentials.

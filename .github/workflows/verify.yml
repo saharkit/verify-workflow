@@ -21,19 +21,16 @@ on:
     outputs:
       result:
         description: Verification conclusion
-        value: ${{ jobs.verify.outputs.result }}
+        value: ${{ jobs.evidence.outputs.result }}
 permissions:
   contents: read
-  checks: write
-  id-token: write
-  attestations: write
 jobs:
   verify:
     runs-on: ${{ inputs.runner }}
     container: ${{ inputs.container || null }}
     timeout-minutes: 60
-    outputs:
-      result: ${{ steps.verdict.outputs.result }}
+    permissions:
+      contents: read
     steps:
       - name: Require pull request context
         uses: actions/github-script@v7
@@ -49,19 +46,28 @@ jobs:
           persist-credentials: false
       - name: Run full verification
         id: command
-        continue-on-error: true
         shell: bash
         env:
           VERIFY_COMMAND: ${{ inputs.command }}
         run: bash --noprofile --norc -eo pipefail -c "$VERIFY_COMMAND"
+  evidence:
+    needs: verify
+    if: ${{ always() && !cancelled() && contains(fromJSON('["success", "failure"]'), needs.verify.result) }}
+    runs-on: ubuntu-latest
+    permissions:
+      checks: write
+      id-token: write
+      attestations: write
+    outputs:
+      result: ${{ steps.verdict.outputs.result }}
+    steps:
       - name: Write verdict
         id: verdict
-        if: ${{ !cancelled() && steps.command.outcome != 'skipped' }}
         uses: actions/github-script@v7
         env:
           VERIFY_COMMAND: ${{ inputs.command }}
           VERIFY_SCOPE: ${{ inputs.scope }}
-          VERIFY_OUTCOME: ${{ steps.command.outcome }}
+          VERIFY_OUTCOME: ${{ needs.verify.result }}
         with:
           script: |
             const fs = require('fs');
@@ -96,7 +102,7 @@ jobs:
         if: ${{ !cancelled() && steps.verdict.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
-          name: verify-verdict
+          name: verify-verdict-${{ inputs.scope }}
           path: ${{ steps.verdict.outputs.path }}
           if-no-files-found: error
       - name: Publish fixed check
@@ -117,7 +123,3 @@ jobs:
               details_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
               output: {title: `Verification ${verdict.result}`, summary: `Scope: ${verdict.scope}; command SHA256: ${verdict.command_sha256}`}
             });
-      - name: Propagate verification failure
-        if: ${{ !cancelled() && steps.command.outcome == 'failure' }}
-        shell: bash
-        run: exit 1
