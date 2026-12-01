@@ -1,0 +1,123 @@
+name: Verify protocol
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: Linux runner label selected by the caller
+        type: string
+        default: ubuntu-latest
+      container:
+        description: Optional Linux container image with bash and Node action prerequisites
+        type: string
+        default: ''
+      command:
+        description: Full verification command, interpreted by bash
+        type: string
+        required: true
+      scope:
+        description: Caller-defined verification scope
+        type: string
+        required: true
+    outputs:
+      result:
+        description: Verification conclusion
+        value: ${{ jobs.verify.outputs.result }}
+permissions:
+  contents: read
+  checks: write
+  id-token: write
+  attestations: write
+jobs:
+  verify:
+    runs-on: ${{ inputs.runner }}
+    container: ${{ inputs.container || null }}
+    timeout-minutes: 60
+    outputs:
+      result: ${{ steps.verdict.outputs.result }}
+    steps:
+      - name: Require pull request context
+        uses: actions/github-script@v7
+        with:
+          script: |
+            if (!context.payload.pull_request) {
+              throw new Error('Verification requires a pull_request event');
+            }
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name }}
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Run full verification
+        id: command
+        continue-on-error: true
+        shell: bash
+        env:
+          VERIFY_COMMAND: ${{ inputs.command }}
+        run: bash --noprofile --norc -eo pipefail -c "$VERIFY_COMMAND"
+      - name: Write verdict
+        id: verdict
+        if: ${{ !cancelled() && steps.command.outcome != 'skipped' }}
+        uses: actions/github-script@v7
+        env:
+          VERIFY_COMMAND: ${{ inputs.command }}
+          VERIFY_SCOPE: ${{ inputs.scope }}
+          VERIFY_OUTCOME: ${{ steps.command.outcome }}
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const crypto = require('crypto');
+            const result = process.env.VERIFY_OUTCOME === 'success' ? 'success' : 'failure';
+            const file = path.join(process.env.RUNNER_TEMP, 'verify-verdict.json');
+            const verdict = {
+              schema_version: 1,
+              repository: `${context.repo.owner}/${context.repo.repo}`,
+              pull_request: context.payload.pull_request.number,
+              head_sha: context.payload.pull_request.head.sha,
+              command_sha256: crypto.createHash('sha256').update(process.env.VERIFY_COMMAND).digest('hex'),
+              scope: process.env.VERIFY_SCOPE,
+              result,
+              run_id: context.runId,
+              run_attempt: Number(process.env.GITHUB_RUN_ATTEMPT)
+            };
+            fs.writeFileSync(file + '.tmp', JSON.stringify(verdict) + '\n');
+            const fd = fs.openSync(file + '.tmp', 'r');
+            fs.fsyncSync(fd);
+            fs.closeSync(fd);
+            fs.renameSync(file + '.tmp', file);
+            core.setOutput('path', file);
+            core.setOutput('result', result);
+      - name: Attest verdict
+        if: ${{ !cancelled() && steps.verdict.outcome == 'success' }}
+        uses: actions/attest@v4
+        with:
+          subject-path: ${{ steps.verdict.outputs.path }}
+      - name: Publish verdict artifact
+        if: ${{ !cancelled() && steps.verdict.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-verdict
+          path: ${{ steps.verdict.outputs.path }}
+          if-no-files-found: error
+      - name: Publish fixed check
+        if: ${{ !cancelled() && steps.verdict.outcome == 'success' }}
+        uses: actions/github-script@v7
+        env:
+          VERDICT_PATH: ${{ steps.verdict.outputs.path }}
+        with:
+          script: |
+            const verdict = JSON.parse(require('fs').readFileSync(process.env.VERDICT_PATH, 'utf8'));
+            await github.rest.checks.create({
+              ...context.repo,
+              name: 'verify',
+              head_sha: verdict.head_sha,
+              status: 'completed',
+              conclusion: verdict.result,
+              external_id: `${context.runId}:${process.env.GITHUB_RUN_ATTEMPT}`,
+              details_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+              output: {title: `Verification ${verdict.result}`, summary: `Scope: ${verdict.scope}; command SHA256: ${verdict.command_sha256}`}
+            });
+      - name: Propagate verification failure
+        if: ${{ !cancelled() && steps.command.outcome == 'failure' }}
+        shell: bash
+        run: exit 1
