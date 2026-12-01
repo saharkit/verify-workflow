@@ -14,12 +14,6 @@ jobs:
       runner: ubuntu-latest
       command: pip install pytest PyYAML && pytest tests/test_verify_workflow_contract.py
       scope: protocol-contract
-  failure-canary:
-    uses: ./.github/workflows/verify.yml
-    with:
-      runner: ubuntu-latest
-      command: exit 1
-      scope: failure-canary
   inspect:
     if: ${{ always() && !cancelled() }}
     strategy:
@@ -28,9 +22,7 @@ jobs:
         include:
           - scope: protocol-contract
             result: success
-          - scope: failure-canary
-            result: failure
-    needs: [verify, failure-canary]
+    needs: verify
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -50,7 +42,6 @@ jobs:
           EXPECTED_SCOPE: ${{ matrix.scope }}
           EXPECTED_RESULT: ${{ matrix.result }}
           VERIFY_JOB_RESULT: ${{ needs.verify.result }}
-          CANARY_JOB_RESULT: ${{ needs.failure-canary.result }}
         with:
           script: |
             const fs = require('fs');
@@ -59,7 +50,7 @@ jobs:
             if (verdict.scope !== process.env.EXPECTED_SCOPE || verdict.result !== process.env.EXPECTED_RESULT) {
               throw new Error('Unexpected verdict scope or result');
             }
-            if (process.env.VERIFY_JOB_RESULT !== 'success' || process.env.CANARY_JOB_RESULT !== 'failure') {
+            if (process.env.VERIFY_JOB_RESULT !== 'success') {
               throw new Error('Verification jobs did not preserve command conclusions');
             }
             const workflowBase = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/.github/workflows`;

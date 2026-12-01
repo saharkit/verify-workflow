@@ -1,5 +1,7 @@
 """Pin the public protocol wiring without pretending to issue certificates locally."""
+import os
 from pathlib import Path
+import subprocess
 
 import yaml
 
@@ -53,19 +55,54 @@ def test_self_test_identity_and_draft_composition():
     assert 'draft ==' not in text and '!github.event.pull_request.draft' not in text
 
 
-def test_failed_command_publishes_failure_evidence():
-    """Pin the live failing-command canary and its evidence inspection."""
-    workflow = yaml.safe_load((ROOT / '.github/workflows/self-test.yml').read_text())
-    canary = workflow['jobs']['failure-canary']
-    assert canary['uses'] == './.github/workflows/verify.yml'
-    assert canary['with']['command'] == 'exit 1'
-    inspect = workflow['jobs']['inspect']
-    assert inspect['needs'] == ['verify', 'failure-canary']
-    assert 'always()' in inspect['if']
-    assert {'scope': 'failure-canary', 'result': 'failure'} in inspect['strategy']['matrix']['include']
-    script = inspect['steps'][-1]['with']['script']
-    assert "process.env.CANARY_JOB_RESULT !== 'failure'" in script
-    assert 'verdict.result !== process.env.EXPECTED_RESULT' in script
-    assert 'check.conclusion === verdict.result' in script
-    assert 'certificate.buildConfigURI === expectedCaller' in script
-    assert 'certificate.buildSignerURI === expectedSigner' in script
+def test_failed_command_publishes_failure_evidence(tmp_path):
+    """Exercise failure verdict creation and check publication without GitHub."""
+    workflow = yaml.safe_load((ROOT / '.github/workflows/verify.yml').read_text())
+    execution = workflow['jobs']['verify']
+    command = next(step for step in execution['steps'] if step.get('id') == 'command')
+    failed = subprocess.run(command['run'], shell=True, executable='/bin/bash',
+                            env={**os.environ, 'VERIFY_COMMAND': 'exit 1'}, check=False)
+    assert failed.returncode == 1
+    assert 'continue-on-error' not in execution
+    evidence = workflow['jobs']['evidence']
+    assert '"failure"' in evidence['if']
+    steps = evidence['steps']
+    verdict = next(step for step in steps if step.get('id') == 'verdict')
+    check = next(step for step in steps if step.get('name') == 'Publish fixed check')
+    harness = """
+const assert = require('assert');
+const fs = require('fs');
+const outputs = {};
+const core = {setOutput: (key, value) => outputs[key] = value};
+const context = {repo: {owner: 'owner', repo: 'repo'}, runId: 123,
+  serverUrl: 'https://github.com', payload: {pull_request: {number: 7, head: {sha: 'head'}}}};
+(async () => {
+  await (async () => {VERDICT_SCRIPT})();
+  const verdict = JSON.parse(fs.readFileSync(outputs.path, 'utf8'));
+  assert.equal(verdict.result, 'failure');
+  assert.equal(verdict.head_sha, 'head');
+  assert.equal(verdict.repository, 'owner/repo');
+  assert.equal(verdict.pull_request, 7);
+  assert.equal(outputs.result, 'failure');
+  process.env.VERDICT_PATH = outputs.path;
+  let published;
+  const github = {rest: {checks: {create: async value => published = value}}};
+  await (async () => {CHECK_SCRIPT})();
+  assert.equal(published.name, 'verify');
+  assert.equal(published.head_sha, verdict.head_sha);
+  assert.equal(published.conclusion, verdict.result);
+  assert.equal(published.external_id, '123:2');
+})().catch(error => {console.error(error); process.exitCode = 1;});
+""".replace('VERDICT_SCRIPT', verdict['with']['script']).replace('CHECK_SCRIPT', check['with']['script'])
+    subprocess.run(['node', '-e', harness], check=True, env={
+        **os.environ, 'RUNNER_TEMP': str(tmp_path), 'VERIFY_COMMAND': 'exit 1',
+        'VERIFY_SCOPE': 'failure-canary', 'VERIFY_OUTCOME': 'failure',
+        'GITHUB_RUN_ATTEMPT': '2',
+    })
+    for action in ('actions/attest@v4', 'actions/upload-artifact@v4'):
+        step = next(step for step in steps if step.get('uses') == action)
+        assert "steps.verdict.outcome == 'success'" in step['if']
+        assert '${{ steps.verdict.outputs.path }}' in step['with'].values()
+    caller = yaml.safe_load((ROOT / '.github/workflows/self-test.yml').read_text())
+    assert 'failure-canary' not in caller['jobs']
+    assert caller['jobs']['inspect']['needs'] == 'verify'

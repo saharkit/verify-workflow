@@ -45,10 +45,10 @@ not a guarantee that a caller-selected command is meaningful. See
 
 The self-test caller verifies the certificate signer at the workflow commit,
 caller build config and matching check through GitHub. It runs full verification
-on draft PRs. An intentional failing-command canary is also inspected for an
-attested failure verdict and matching check even though its execution job fails.
-The canary makes the self-test run fail intentionally; require its `inspect`
-matrix rather than the canary job when assessing the self-test. Fork PR tokens normally lack write/OIDC permissions: these runs
+on draft PRs. A local behavioral failure test executes the evidence scripts with a
+failed execution-job status and checks the failure verdict, attestation subject,
+artifact and fixed check publication. The PR caller publishes only its full
+verification verdict, so a canary cannot overwrite its fixed check. Fork PR tokens normally lack write/OIDC permissions: these runs
 fail closed; use an appropriately authorized caller venue. Do not use
 `pull_request_target` to execute untrusted PR code with privileged credentials.
 This repository holds no engine code, client registry or credentials.
