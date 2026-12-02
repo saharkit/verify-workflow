@@ -45,8 +45,8 @@ not a guarantee that a caller-selected command is meaningful. See
 
 The self-test caller verifies the certificate signer at the workflow commit,
 caller build config and matching check through GitHub. It runs full verification
-on draft PRs. A local behavioral failure test executes the evidence scripts with a
-failed execution-job status and checks the failure verdict, attestation subject,
+on draft PRs. A local behavioral test executes the evidence scripts with success
+and failure execution-job statuses and checks the verdict, attestation subject,
 artifact and fixed check publication. The PR caller publishes only its full
 verification verdict, so a canary cannot overwrite its fixed check. Fork PR tokens normally lack write/OIDC permissions: these runs
 fail closed; use an appropriately authorized caller venue. Do not use

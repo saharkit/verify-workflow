@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import subprocess
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,17 +53,29 @@ def test_self_test_identity_and_draft_composition():
     text = (ROOT / '.github/workflows/self-test.yml').read_text()
     for required in ('--signer-workflow', '--signer-digest', 'certificate.buildConfigURI === expectedCaller', 'certificate.buildSignerURI === expectedSigner', 'checks.listForRef', 'check.conclusion === verdict.result'):
         assert required in text
+    for required in ('item?.verificationResult?.signature?.certificate',
+                     'Missing verified signature certificate',
+                     'Missing certificate buildConfigURI',
+                     'Missing certificate buildSignerURI'):
+        assert required in text
     assert 'draft ==' not in text and '!github.event.pull_request.draft' not in text
 
 
-def test_failed_command_publishes_failure_evidence(tmp_path):
-    """Exercise failure verdict creation and check publication without GitHub."""
+@pytest.mark.parametrize('exit_code,result', [(1, 'failure'), (0, 'success')])
+def test_failed_command_publishes_failure_evidence(tmp_path, exit_code, result):
+    """Exercise success and failure verdicts and check publication without GitHub.
+
+    Args:
+        tmp_path: Temporary evidence directory.
+        exit_code: Verification command exit status.
+        result: Expected verdict conclusion.
+    """
     workflow = yaml.safe_load((ROOT / '.github/workflows/verify.yml').read_text())
     execution = workflow['jobs']['verify']
     command = next(step for step in execution['steps'] if step.get('id') == 'command')
     failed = subprocess.run(command['run'], shell=True, executable='/bin/bash',
-                            env={**os.environ, 'VERIFY_COMMAND': 'exit 1'}, check=False)
-    assert failed.returncode == 1
+                            env={**os.environ, 'VERIFY_COMMAND': f'exit {exit_code}'}, check=False)
+    assert failed.returncode == exit_code
     assert 'continue-on-error' not in execution
     evidence = workflow['jobs']['evidence']
     assert '"failure"' in evidence['if']
@@ -79,11 +92,11 @@ const context = {repo: {owner: 'owner', repo: 'repo'}, runId: 123,
 (async () => {
   await (async () => {VERDICT_SCRIPT})();
   const verdict = JSON.parse(fs.readFileSync(outputs.path, 'utf8'));
-  assert.equal(verdict.result, 'failure');
+  assert.equal(verdict.result, process.env.EXPECTED_RESULT);
   assert.equal(verdict.head_sha, 'head');
   assert.equal(verdict.repository, 'owner/repo');
   assert.equal(verdict.pull_request, 7);
-  assert.equal(outputs.result, 'failure');
+  assert.equal(outputs.result, process.env.EXPECTED_RESULT);
   process.env.VERDICT_PATH = outputs.path;
   let published;
   const github = {rest: {checks: {create: async value => published = value}}};
@@ -95,8 +108,9 @@ const context = {repo: {owner: 'owner', repo: 'repo'}, runId: 123,
 })().catch(error => {console.error(error); process.exitCode = 1;});
 """.replace('VERDICT_SCRIPT', verdict['with']['script']).replace('CHECK_SCRIPT', check['with']['script'])
     subprocess.run(['node', '-e', harness], check=True, env={
-        **os.environ, 'RUNNER_TEMP': str(tmp_path), 'VERIFY_COMMAND': 'exit 1',
-        'VERIFY_SCOPE': 'failure-canary', 'VERIFY_OUTCOME': 'failure',
+        **os.environ, 'RUNNER_TEMP': str(tmp_path), 'VERIFY_COMMAND': f'exit {exit_code}',
+        'VERIFY_SCOPE': 'protocol-contract', 'VERIFY_OUTCOME': result,
+        'EXPECTED_RESULT': result,
         'GITHUB_RUN_ATTEMPT': '2',
     })
     for action in ('actions/attest@v4', 'actions/upload-artifact@v4'):
