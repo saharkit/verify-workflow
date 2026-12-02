@@ -1,0 +1,81 @@
+name: Protocol self-test
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+permissions:
+  contents: read
+  checks: write
+  id-token: write
+  attestations: write
+jobs:
+  verify:
+    uses: ./.github/workflows/verify.yml
+    with:
+      runner: ubuntu-latest
+      command: pip install pytest PyYAML && pytest tests/test_verify_workflow_contract.py
+      scope: protocol-contract
+  inspect:
+    if: ${{ always() && !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - scope: protocol-contract
+            result: success
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verify-verdict-${{ matrix.scope }}
+      - name: Verify signer and caller identities
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          WORKFLOW_SHA: ${{ github.sha }}
+        run: |
+          gh attestation verify verify-verdict.json --repo "$REPOSITORY" \
+            --signer-workflow "$REPOSITORY/.github/workflows/verify.yml" \
+            --signer-digest "$WORKFLOW_SHA" --format json > verified.json
+      - uses: actions/github-script@v7
+        env:
+          EXPECTED_SCOPE: ${{ matrix.scope }}
+          EXPECTED_RESULT: ${{ matrix.result }}
+          VERIFY_JOB_RESULT: ${{ needs.verify.result }}
+        with:
+          script: |
+            const fs = require('fs');
+            const verified = JSON.parse(fs.readFileSync('verified.json', 'utf8'));
+            const verdict = JSON.parse(fs.readFileSync('verify-verdict.json', 'utf8'));
+            if (verdict.scope !== process.env.EXPECTED_SCOPE || verdict.result !== process.env.EXPECTED_RESULT) {
+              throw new Error('Unexpected verdict scope or result');
+            }
+            if (process.env.VERIFY_JOB_RESULT !== 'success') {
+              throw new Error('Verification jobs did not preserve command conclusions');
+            }
+            const workflowBase = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/.github/workflows`;
+            const expectedCaller = `${workflowBase}/self-test.yml@${context.ref}`;
+            const expectedSigner = `${workflowBase}/verify.yml@${context.ref}`;
+            if (!Array.isArray(verified) || verified.length === 0) {
+              throw new Error('Missing attestation verification results');
+            }
+            const certificates = verified.map(item => {
+              const certificate = item?.verificationResult?.signature?.certificate;
+              if (!certificate) {
+                throw new Error('Missing verified signature certificate');
+              }
+              if (typeof certificate.buildConfigURI !== 'string') {
+                throw new Error('Missing certificate buildConfigURI');
+              }
+              if (typeof certificate.buildSignerURI !== 'string') {
+                throw new Error('Missing certificate buildSignerURI');
+              }
+              return certificate;
+            });
+            if (!certificates.some(certificate => certificate.buildConfigURI === expectedCaller && certificate.buildSignerURI === expectedSigner)) {
+              throw new Error('Caller build config or reusable workflow signer identity mismatch');
+            }
+            const checks = await github.paginate(github.rest.checks.listForRef, {...context.repo, ref: verdict.head_sha});
+            if (!checks.some(check => check.name === 'verify' && check.conclusion === verdict.result && check.external_id === `${context.runId}:${process.env.GITHUB_RUN_ATTEMPT}`)) {
+              throw new Error('Fixed check does not carry this run verdict');
+            }
