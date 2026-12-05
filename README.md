@@ -1,11 +1,12 @@
 # verify-workflow
 
 Public client-side verification protocol. Call `.github/workflows/verify.yml`
-from a `pull_request` workflow using a reviewed full commit SHA:
+from a workflow dispatched on the caller default branch using a reviewed full commit SHA:
 
 ```yaml
 permissions:
   contents: read
+  pull-requests: read
   checks: write
   id-token: write
   attestations: write
@@ -13,12 +14,16 @@ jobs:
   verify:
     uses: saharkit/verify-workflow/.github/workflows/verify.yml@<full-commit-sha>
     with:
+      head_sha: ${{ inputs.head_sha }}
       runner: ubuntu-latest
       command: make verify
       scope: full
 ```
 
-Inputs: `runner` is a Linux runner label; `container` is an optional image;
+Inputs: required `head_sha` is an immutable 40-hex SHA identifying exactly one
+open PR head in the caller repository (drafts included). Unassociated, stale,
+closed and ambiguous heads are refused before checkout or verification.
+`runner` is a Linux runner label; `container` is an optional image;
 `command` is a bash command; `scope` is a caller-defined string. Runners need
 bash and the prerequisites for JavaScript actions; containers must provide them.
 The command runs against the exact PR head, including for draft PRs, with a
@@ -33,8 +38,10 @@ promise a verdict. Require the workflow job as well as the fixed check.
 
 The execution job has only read permission and no OIDC permission. A separate
 GitHub-hosted evidence job never checks out or executes PR code. It constructs
-metadata from the event and takes the result from the completed execution job,
-without consuming execution-job files or outputs. Use ephemeral caller runners
+metadata from a separate read-only PR-association job and takes the result from the completed execution job,
+without consuming execution-job files or outputs. Checkout uses the validated
+SHA and asserts HEAD before executing the command. The caller default-branch
+ref remains the certificate build-config identity even when testing a PR head. Use ephemeral caller runners
 to prevent PR code persisting into later jobs on caller infrastructure.
 
 The verdict is attested inside the reusable workflow using OIDC. Consumers must

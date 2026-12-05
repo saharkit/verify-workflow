@@ -2,6 +2,10 @@ name: Verify protocol
 on:
   workflow_call:
     inputs:
+      head_sha:
+        description: Immutable head SHA of an open pull request in the caller repository
+        type: string
+        required: true
       runner:
         description: Linux runner label selected by the caller
         type: string
@@ -25,25 +29,54 @@ on:
 permissions:
   contents: read
 jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      head_sha: ${{ steps.head.outputs.head_sha }}
+      pull_request: ${{ steps.head.outputs.pull_request }}
+    steps:
+      - name: Validate requested PR head
+        id: head
+        uses: actions/github-script@v7
+        env:
+          REQUESTED_HEAD: ${{ inputs.head_sha }}
+        with:
+          script: |
+            const head = process.env.REQUESTED_HEAD;
+            if (!/^[0-9a-fA-F]{40}$/.test(head)) {
+              throw new Error('head_sha must be an immutable 40-hex SHA');
+            }
+            const sha = head.toLowerCase();
+            const pulls = await github.paginate(github.rest.repos.listPullRequestsAssociatedWithCommit,
+              {...context.repo, commit_sha: sha, per_page: 100});
+            const matches = pulls.filter(pr => pr.state === 'open' &&
+              pr.base.repo.full_name === `${context.repo.owner}/${context.repo.repo}` &&
+              pr.head.sha === sha);
+            if (matches.length !== 1) {
+              throw new Error('head_sha must identify exactly one open PR head in the caller repository');
+            }
+            core.setOutput('head_sha', sha);
+            core.setOutput('pull_request', matches[0].number);
   verify:
+    needs: resolve
     runs-on: ${{ inputs.runner }}
     container: ${{ inputs.container || null }}
     timeout-minutes: 60
     permissions:
       contents: read
     steps:
-      - name: Require pull request context
-        uses: actions/github-script@v7
-        with:
-          script: |
-            if (!context.payload.pull_request) {
-              throw new Error('Verification requires a pull_request event');
-            }
       - uses: actions/checkout@v4
         with:
-          repository: ${{ github.event.pull_request.head.repo.full_name }}
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ needs.resolve.outputs.head_sha }}
           persist-credentials: false
+      - name: Assert checkout identity
+        shell: bash
+        env:
+          EXPECTED_HEAD: ${{ needs.resolve.outputs.head_sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
       - name: Run full verification
         id: command
         shell: bash
@@ -51,8 +84,8 @@ jobs:
           VERIFY_COMMAND: ${{ inputs.command }}
         run: bash --noprofile --norc -eo pipefail -c "$VERIFY_COMMAND"
   evidence:
-    needs: verify
-    if: ${{ always() && !cancelled() && contains(fromJSON('["success", "failure"]'), needs.verify.result) }}
+    needs: [resolve, verify]
+    if: ${{ always() && !cancelled() && needs.resolve.result == 'success' && contains(fromJSON('["success", "failure"]'), needs.verify.result) }}
     runs-on: ubuntu-latest
     permissions:
       checks: write
@@ -67,6 +100,8 @@ jobs:
         env:
           VERIFY_COMMAND: ${{ inputs.command }}
           VERIFY_SCOPE: ${{ inputs.scope }}
+          VERIFIED_HEAD: ${{ needs.resolve.outputs.head_sha }}
+          VERIFIED_PR: ${{ needs.resolve.outputs.pull_request }}
           VERIFY_OUTCOME: ${{ needs.verify.result }}
         with:
           script: |
@@ -78,8 +113,8 @@ jobs:
             const verdict = {
               schema_version: 1,
               repository: `${context.repo.owner}/${context.repo.repo}`,
-              pull_request: context.payload.pull_request.number,
-              head_sha: context.payload.pull_request.head.sha,
+              pull_request: Number(process.env.VERIFIED_PR),
+              head_sha: process.env.VERIFIED_HEAD,
               command_sha256: crypto.createHash('sha256').update(process.env.VERIFY_COMMAND).digest('hex'),
               scope: process.env.VERIFY_SCOPE,
               result,

@@ -13,14 +13,14 @@ def test_reusable_protocol_contract():
     """Catch lost input, head binding, failure evidence, or permission wiring (L1)."""
     workflow = yaml.safe_load((ROOT / '.github/workflows/verify.yml').read_text())
     call = workflow[True]['workflow_call']
-    assert set(call['inputs']) == {'runner', 'container', 'command', 'scope'}
+    assert set(call['inputs']) == {'head_sha', 'runner', 'container', 'command', 'scope'}
     assert workflow['permissions'] == {'contents': 'read'}
     job = workflow['jobs']['verify']
     assert job['runs-on'] == '${{ inputs.runner }}'
     assert job['container'] == '${{ inputs.container || null }}'
     steps = job['steps']
     checkout = next(step for step in steps if step.get('uses', '').startswith('actions/checkout@'))
-    assert checkout['with']['ref'] == '${{ github.event.pull_request.head.sha }}'
+    assert checkout['with']['ref'] == '${{ needs.resolve.outputs.head_sha }}'
     assert checkout['with']['persist-credentials'] is False
     command = next(step for step in steps if step.get('id') == 'command')
     assert 'continue-on-error' not in command
@@ -28,7 +28,7 @@ def test_reusable_protocol_contract():
     assert '$VERIFY_COMMAND' in command['run']
     assert 'inputs.command' not in command['run']
     evidence = workflow['jobs']['evidence']
-    assert evidence['needs'] == 'verify'
+    assert evidence['needs'] == ['resolve', 'verify']
     assert evidence['runs-on'] == 'ubuntu-latest'
     assert evidence['permissions'] == {'checks': 'write', 'id-token': 'write', 'attestations': 'write'}
     assert 'always()' in evidence['if']
@@ -73,7 +73,7 @@ def test_failed_command_publishes_failure_evidence(tmp_path, exit_code, result):
     workflow = yaml.safe_load((ROOT / '.github/workflows/verify.yml').read_text())
     execution = workflow['jobs']['verify']
     command = next(step for step in execution['steps'] if step.get('id') == 'command')
-    failed = subprocess.run(command['run'], shell=True, executable='/bin/bash',
+    failed = subprocess.run(['/bin/bash', '-c', command['run']], timeout=10,
                             env={**os.environ, 'VERIFY_COMMAND': f'exit {exit_code}'}, check=False)
     assert failed.returncode == exit_code
     assert 'continue-on-error' not in execution
@@ -107,12 +107,13 @@ const context = {repo: {owner: 'owner', repo: 'repo'}, runId: 123,
   assert.equal(published.external_id, '123:2');
 })().catch(error => {console.error(error); process.exitCode = 1;});
 """.replace('VERDICT_SCRIPT', verdict['with']['script']).replace('CHECK_SCRIPT', check['with']['script'])
-    subprocess.run(['node', '-e', harness], check=True, env={
+    completed = subprocess.run(['node', '-e', harness], capture_output=True, timeout=10, check=False, env={
         **os.environ, 'RUNNER_TEMP': str(tmp_path), 'VERIFY_COMMAND': f'exit {exit_code}',
         'VERIFY_SCOPE': 'protocol-contract', 'VERIFY_OUTCOME': result,
         'EXPECTED_RESULT': result,
-        'GITHUB_RUN_ATTEMPT': '2',
+        'GITHUB_RUN_ATTEMPT': '2', 'VERIFIED_HEAD': 'head', 'VERIFIED_PR': '7',
     })
+    assert completed.returncode == 0, completed.stderr
     for action in ('actions/attest@v4', 'actions/upload-artifact@v4'):
         step = next(step for step in steps if step.get('uses') == action)
         assert "steps.verdict.outcome == 'success'" in step['if']
@@ -120,3 +121,68 @@ const context = {repo: {owner: 'owner', repo: 'repo'}, runId: 123,
     caller = yaml.safe_load((ROOT / '.github/workflows/self-test.yml').read_text())
     assert 'failure-canary' not in caller['jobs']
     assert caller['jobs']['inspect']['needs'] == 'verify'
+
+
+@pytest.mark.parametrize('case', ['open', 'draft', 'foreign', 'stale', 'malformed'])
+def test_dispatch_head_binding(tmp_path, case):
+    """Catch dispatch payload dependence or verification of an unassociated head (L3).
+
+    Args:
+        tmp_path: Isolated verdict directory.
+        case: PR association scenario.
+    """
+    workflow = yaml.safe_load((ROOT / '.github/workflows/verify.yml').read_text())
+    jobs = workflow['jobs']
+    resolve = jobs['resolve']
+    assert resolve['permissions'] == {'contents': 'read', 'pull-requests': 'read'}
+    assert jobs['verify']['needs'] == 'resolve'
+    assert "needs.resolve.result == 'success'" in jobs['evidence']['if']
+    assert jobs['verify']['steps'][1]['run'] == 'test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"'
+    verdict = next(s for s in jobs['evidence']['steps'] if s.get('id') == 'verdict')
+    assert verdict['env']['VERIFIED_HEAD'] == '${{ needs.resolve.outputs.head_sha }}'
+    assert verdict['env']['VERIFIED_PR'] == '${{ needs.resolve.outputs.pull_request }}'
+    harness = r"""
+const assert = require('assert');
+const fs = require('fs');
+const outputs = {};
+const core = {setOutput: (key, value) => outputs[key] = value};
+const context = {repo: {owner: 'owner', repo: 'repo'}, ref: 'refs/heads/main',
+  runId: 123, payload: {}};
+const sha = 'a'.repeat(40);
+const scenario = process.env.CASE;
+process.env.REQUESTED_HEAD = scenario === 'malformed' ? 'main' : sha;
+const pr = {number: 7, state: 'open', draft: scenario === 'draft',
+  base: {repo: {full_name: scenario === 'foreign' ? 'other/repo' : 'owner/repo'}},
+  head: {sha: scenario === 'stale' ? 'b'.repeat(40) : sha}};
+const github = {rest: {repos: {listPullRequestsAssociatedWithCommit: {}}},
+  paginate: async (_, args) => {
+    assert.equal(args.commit_sha, sha);
+    assert.equal(args.owner, 'owner');
+    assert.equal(args.repo, 'repo');
+    return [pr];
+  }};
+(async () => {
+  let refused = false;
+  try { await (async () => {RESOLVE})(); } catch (error) { refused = true; }
+  if (!['open', 'draft'].includes(scenario)) {
+    assert(refused, 'invalid head must be refused before verification');
+    assert.deepEqual(outputs, {});
+    return;
+  }
+  assert(!refused, 'open and draft PR heads must resolve');
+  assert.equal(outputs.head_sha, sha);
+  process.env.VERIFIED_HEAD = outputs.head_sha;
+  process.env.VERIFIED_PR = outputs.pull_request;
+  await (async () => {VERDICT})();
+  const verdict = JSON.parse(fs.readFileSync(outputs.path, 'utf8'));
+  assert.equal(verdict.head_sha, sha);
+  assert.equal(verdict.pull_request, 7);
+})().catch(error => {console.error(error); process.exitCode = 1;});
+""".replace('RESOLVE', resolve['steps'][0]['with']['script']).replace('VERDICT', verdict['with']['script'])
+    completed = subprocess.run(['node', '-e', harness], capture_output=True,
+                               check=False, timeout=10, env={
+        'PATH': os.environ['PATH'], 'CASE': case, 'RUNNER_TEMP': str(tmp_path),
+        'VERIFY_COMMAND': 'true', 'VERIFY_SCOPE': 'dispatch',
+        'VERIFY_OUTCOME': 'success', 'GITHUB_RUN_ATTEMPT': '1',
+    })
+    assert completed.returncode == 0, completed.stderr
