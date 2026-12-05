@@ -1,9 +1,16 @@
 name: Protocol self-test
 on:
+  workflow_dispatch:
+    inputs:
+      head_sha:
+        description: Open PR head to verify
+        required: true
+        type: string
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
 permissions:
   contents: read
+  pull-requests: read
   checks: write
   id-token: write
   attestations: write
@@ -11,6 +18,7 @@ jobs:
   verify:
     uses: ./.github/workflows/verify.yml
     with:
+      head_sha: ${{ inputs.head_sha || github.event.pull_request.head.sha }}
       runner: ubuntu-latest
       command: pip install pytest PyYAML && pytest tests/test_verify_workflow_contract.py
       scope: protocol-contract
