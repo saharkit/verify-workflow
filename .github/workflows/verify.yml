@@ -14,6 +14,14 @@ on:
         description: Optional Linux container image with bash and Node action prerequisites
         type: string
         default: ''
+      setup_uv:
+        description: Install uv before running verification
+        type: boolean
+        default: false
+      python_version:
+        description: Optional Python version to install when setup_uv is enabled
+        type: string
+        default: ''
       command:
         description: Full verification command, interpreted by bash
         type: string
@@ -77,6 +85,11 @@ jobs:
         env:
           EXPECTED_HEAD: ${{ needs.resolve.outputs.head_sha }}
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+      - name: Set up uv and Python
+        if: ${{ inputs.setup_uv }}
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          python-version: ${{ inputs.python_version }}
       - name: Run full verification
         id: command
         shell: bash

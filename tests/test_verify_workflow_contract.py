@@ -13,7 +13,7 @@ def test_reusable_protocol_contract():
     """Catch lost input, head binding, failure evidence, or permission wiring (L1)."""
     workflow = yaml.safe_load((ROOT / '.github/workflows/verify.yml').read_text())
     call = workflow[True]['workflow_call']
-    assert set(call['inputs']) == {'head_sha', 'runner', 'container', 'command', 'scope'}
+    assert set(call['inputs']) == {'head_sha', 'runner', 'container', 'setup_uv', 'python_version', 'command', 'scope'}
     assert workflow['permissions'] == {'contents': 'read'}
     job = workflow['jobs']['verify']
     assert job['runs-on'] == '${{ inputs.runner }}'
@@ -43,6 +43,26 @@ def test_reusable_protocol_contract():
     check = next(step for step in steps if step.get('name') == 'Publish fixed check')
     assert "name: 'verify'" in check['with']['script']
     assert 'conclusion: verdict.result' in check['with']['script']
+
+
+def test_optional_uv_python_setup_contract():
+    """Catch enabled-by-default, unpinned, misplaced, or unwired setup (L2)."""
+    workflow = yaml.safe_load((ROOT / '.github/workflows/verify.yml').read_text())
+    inputs = workflow[True]['workflow_call']['inputs']
+    assert inputs['setup_uv']['type'] == 'boolean'
+    assert inputs['setup_uv']['default'] is False
+    assert inputs['python_version']['type'] == 'string'
+    assert inputs['python_version']['default'] == ''
+    assert not inputs['setup_uv'].get('required', False)
+    assert not inputs['python_version'].get('required', False)
+    steps = workflow['jobs']['verify']['steps']
+    setup, = [step for step in steps if step.get('uses', '').startswith('astral-sh/setup-uv@')]
+    assert setup['uses'] == 'astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951'
+    assert setup['if'] == '${{ inputs.setup_uv }}'
+    assert setup['with']['python-version'] == '${{ inputs.python_version }}'
+    identity = next(step for step in steps if step.get('name') == 'Assert checkout identity')
+    command = next(step for step in steps if step.get('id') == 'command')
+    assert steps.index(identity) < steps.index(setup) < steps.index(command)
 
 
 def test_self_test_identity_and_draft_composition():

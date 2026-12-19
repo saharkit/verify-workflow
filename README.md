@@ -26,6 +26,12 @@ closed and ambiguous heads are refused before checkout or verification.
 `runner` is a Linux runner label; `container` is an optional image;
 `command` is a bash command; `scope` is a caller-defined string. Runners need
 bash and the prerequisites for JavaScript actions; containers must provide them.
+`setup_uv` is an optional boolean (default `false`); enabling it installs uv
+after checkout and before the verification command. `python_version` is an
+optional string (default empty), passed to setup-uv's `python-version` input
+when `setup_uv` is enabled. For example, pass `setup_uv: true` and
+`python_version: "3.14"` to install uv and Python 3.14. With neither input,
+the setup step is skipped; `python_version` alone does not enable setup.
 The command runs against the exact PR head, including for draft PRs, with a
 60-minute job limit. The command is intentionally executable caller input.
 
