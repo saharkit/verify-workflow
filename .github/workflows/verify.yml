@@ -86,6 +86,51 @@ jobs:
             core.setOutput('pull_request', matches[0].number);
   verify:
     needs: resolve
+    if: ${{ inputs.install_command == '' }}
+    runs-on: ${{ inputs.runner }}
+    container: ${{ inputs.container || null }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.head_sha }}
+          persist-credentials: false
+      - name: Assert checkout identity
+        shell: bash
+        env:
+          EXPECTED_HEAD: ${{ needs.resolve.outputs.head_sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+      - name: Set up uv and Python
+        if: ${{ inputs.setup_uv }}
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          python-version: ${{ inputs.python_version }}
+      - name: Install requested Python
+        if: ${{ inputs.setup_uv }}
+        shell: bash
+        env:
+          UV_PYTHON_DOWNLOADS: automatic
+          UV_PYTHON_INSTALL_DIR: ${{ runner.temp }}/uv-python
+          UV_PYTHON: ${{ inputs.python_version }}
+        run: |
+          uv python install "$UV_PYTHON"
+          printf '%s\n' "UV_PYTHON_DOWNLOADS=$UV_PYTHON_DOWNLOADS" \
+            "UV_PYTHON_INSTALL_DIR=$UV_PYTHON_INSTALL_DIR" "UV_PYTHON=$UV_PYTHON" >> "$GITHUB_ENV"
+      - name: Probe requested Python
+        if: ${{ inputs.setup_uv }}
+        shell: bash
+        run: uv run --no-project python -c "import sys; print(sys.version)"
+      - name: Run full verification
+        id: command
+        shell: bash
+        env:
+          VERIFY_COMMAND: ${{ inputs.command }}
+        run: bash --noprofile --norc -eo pipefail -c "$VERIFY_COMMAND"
+  verify_install:
+    needs: resolve
+    if: ${{ inputs.install_command != '' }}
     runs-on: ${{ inputs.runner }}
     container: ${{ inputs.container || null }}
     timeout-minutes: 60
@@ -152,8 +197,8 @@ jobs:
           VERIFY_COMMAND: ${{ inputs.command }}
         run: bash --noprofile --norc -eo pipefail -c "$VERIFY_COMMAND"
   evidence:
-    needs: [resolve, verify]
-    if: ${{ always() && !cancelled() && needs.resolve.result == 'success' && contains(fromJSON('["success", "failure"]'), needs.verify.result) }}
+    needs: [resolve, verify, verify_install]
+    if: ${{ always() && !cancelled() && needs.resolve.result == 'success' && ((inputs.install_command == '' && contains(fromJSON('["success", "failure"]'), needs.verify.result)) || (inputs.install_command != '' && contains(fromJSON('["success", "failure"]'), needs.verify_install.result))) }}
     runs-on: ubuntu-latest
     permissions:
       checks: write
@@ -170,7 +215,7 @@ jobs:
           VERIFY_SCOPE: ${{ inputs.scope }}
           VERIFIED_HEAD: ${{ needs.resolve.outputs.head_sha }}
           VERIFIED_PR: ${{ needs.resolve.outputs.pull_request }}
-          VERIFY_OUTCOME: ${{ needs.verify.result }}
+          VERIFY_OUTCOME: ${{ inputs.install_command == '' && needs.verify.result || needs.verify_install.result }}
         with:
           script: |
             const fs = require('fs');
