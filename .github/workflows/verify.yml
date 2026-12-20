@@ -107,6 +107,7 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
         with:
           python-version: ${{ inputs.python_version }}
+          enable-cache: false
       - name: Install requested Python
         if: ${{ inputs.setup_uv }}
         shell: bash
@@ -152,6 +153,7 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
         with:
           python-version: ${{ inputs.python_version }}
+          enable-cache: false
       - name: Install requested Python
         if: ${{ inputs.setup_uv }}
         shell: bash
