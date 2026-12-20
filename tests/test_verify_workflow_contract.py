@@ -13,7 +13,7 @@ def test_reusable_protocol_contract():
     """Catch lost input, head binding, failure evidence, or permission wiring (L1)."""
     workflow = yaml.safe_load((ROOT / '.github/workflows/verify.yml').read_text())
     call = workflow[True]['workflow_call']
-    assert set(call['inputs']) == {'head_sha', 'runner', 'container', 'setup_uv', 'python_version', 'command', 'scope'}
+    assert set(call['inputs']) == {'head_sha', 'runner', 'container', 'setup_uv', 'python_version', 'command', 'scope', 'gcp_workload_identity_provider', 'gcp_service_account', 'install_command', 'install_token_env'}
     assert workflow['permissions'] == {'contents': 'read'}
     job = workflow['jobs']['verify']
     assert job['runs-on'] == '${{ inputs.runner }}'
@@ -24,7 +24,7 @@ def test_reusable_protocol_contract():
     assert checkout['with']['persist-credentials'] is False
     command = next(step for step in steps if step.get('id') == 'command')
     assert 'continue-on-error' not in command
-    assert job['permissions'] == {'contents': 'read'}
+    assert job['permissions'] == {'contents': 'read', 'id-token': 'write'}
     assert '$VERIFY_COMMAND' in command['run']
     assert 'inputs.command' not in command['run']
     evidence = workflow['jobs']['evidence']
@@ -220,3 +220,58 @@ const github = {rest: {repos: {listPullRequestsAssociatedWithCommit: {}}},
         'VERIFY_OUTCOME': 'success', 'GITHUB_RUN_ATTEMPT': '1',
     })
     assert completed.returncode == 0, completed.stderr
+
+
+def test_optional_authenticated_install_contract():
+    """Catch unconditional auth, credential files, or lost install ordering (L2)."""
+    workflow = yaml.safe_load((ROOT / '.github/workflows/verify.yml').read_text())
+    inputs = workflow[True]['workflow_call']['inputs']
+    for name in ('gcp_workload_identity_provider', 'gcp_service_account', 'install_command', 'install_token_env'):
+        assert inputs[name]['type'] == 'string'
+        assert inputs[name]['default'] == ('INSTALL_TOKEN' if name == 'install_token_env' else '')
+        assert not inputs[name].get('required', False)
+    steps = workflow['jobs']['verify']['steps']
+    auth = next(step for step in steps if step.get('id') == 'install_auth')
+    install = next(step for step in steps if step.get('name') == 'Install dependencies')
+    command = next(step for step in steps if step.get('id') == 'command')
+    assert steps.index(auth) < steps.index(install) < steps.index(command)
+    assert steps.index(next(step for step in steps if step.get('name') == 'Probe requested Python')) < steps.index(auth)
+    assert auth['if'] == install['if'] == "${{ inputs.install_command != '' }}"
+    assert auth['uses'] == 'google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77'
+    assert auth['with'] == {
+        'workload_identity_provider': '${{ inputs.gcp_workload_identity_provider }}',
+        'service_account': '${{ inputs.gcp_service_account }}',
+        'token_format': 'access_token', 'create_credentials_file': False,
+        'export_environment_variables': False,
+    }
+    assert install['env'] == {
+        'INSTALL_COMMAND': '${{ inputs.install_command }}',
+        'INSTALL_TOKEN_ENV': '${{ inputs.install_token_env }}',
+        'INSTALL_ACCESS_TOKEN': '${{ steps.install_auth.outputs.access_token }}',
+    }
+    assert 'continue-on-error' not in install
+    assert 'GITHUB_ENV' not in install['run']
+
+
+@pytest.mark.parametrize('variable,command,expected', [
+    ('INSTALL_TOKEN', 'test "$INSTALL_TOKEN" = sample', 0),
+    ('PRIVATE_PASSWORD', 'test "$PRIVATE_PASSWORD" = sample', 0),
+    ('INSTALL_TOKEN', 'exit 7', 7),
+    ('BAD-NAME', 'exit 0', 1),
+])
+def test_install_command_token_environment(variable, command, expected):
+    """Catch broken token naming, swallowed failure, or invalid env names (L2).
+
+    Args:
+        variable: Requested token environment name.
+        command: Installation command.
+        expected: Expected command status.
+    """
+    workflow = yaml.safe_load((ROOT / '.github/workflows/verify.yml').read_text())
+    install = next(step for step in workflow['jobs']['verify']['steps'] if step.get('name') == 'Install dependencies')
+    completed = subprocess.run(['/bin/bash', '-c', install['run']], capture_output=True,
+                               check=False, timeout=10, env={
+        'PATH': os.environ['PATH'], 'INSTALL_TOKEN_ENV': variable,
+        'INSTALL_ACCESS_TOKEN': 'sample', 'INSTALL_COMMAND': command,
+    })
+    assert completed.returncode == expected, completed.stderr
