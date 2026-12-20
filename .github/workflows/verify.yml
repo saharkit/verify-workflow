@@ -22,6 +22,22 @@ on:
         description: Optional Python version to install when setup_uv is enabled
         type: string
         default: ''
+      gcp_workload_identity_provider:
+        description: Workload Identity Provider for authenticated installation
+        type: string
+        default: ''
+      gcp_service_account:
+        description: Service account for the installation access token
+        type: string
+        default: ''
+      install_command:
+        description: Optional bash installation command before verification
+        type: string
+        default: ''
+      install_token_env:
+        description: Environment variable carrying the installation access token
+        type: string
+        default: 'INSTALL_TOKEN'
       command:
         description: Full verification command, interpreted by bash
         type: string
@@ -70,6 +86,7 @@ jobs:
             core.setOutput('pull_request', matches[0].number);
   verify:
     needs: resolve
+    if: ${{ inputs.install_command == '' }}
     runs-on: ${{ inputs.runner }}
     container: ${{ inputs.container || null }}
     timeout-minutes: 60
@@ -90,6 +107,7 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
         with:
           python-version: ${{ inputs.python_version }}
+          enable-cache: false
       - name: Install requested Python
         if: ${{ inputs.setup_uv }}
         shell: bash
@@ -111,9 +129,78 @@ jobs:
         env:
           VERIFY_COMMAND: ${{ inputs.command }}
         run: bash --noprofile --norc -eo pipefail -c "$VERIFY_COMMAND"
+  verify_install:
+    needs: resolve
+    if: ${{ inputs.install_command != '' }}
+    runs-on: ${{ inputs.runner }}
+    container: ${{ inputs.container || null }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.head_sha }}
+          persist-credentials: false
+      - name: Assert checkout identity
+        shell: bash
+        env:
+          EXPECTED_HEAD: ${{ needs.resolve.outputs.head_sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+      - name: Set up uv and Python
+        if: ${{ inputs.setup_uv }}
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          python-version: ${{ inputs.python_version }}
+          enable-cache: false
+      - name: Install requested Python
+        if: ${{ inputs.setup_uv }}
+        shell: bash
+        env:
+          UV_PYTHON_DOWNLOADS: automatic
+          UV_PYTHON_INSTALL_DIR: ${{ runner.temp }}/uv-python
+          UV_PYTHON: ${{ inputs.python_version }}
+        run: |
+          uv python install "$UV_PYTHON"
+          printf '%s\n' "UV_PYTHON_DOWNLOADS=$UV_PYTHON_DOWNLOADS" \
+            "UV_PYTHON_INSTALL_DIR=$UV_PYTHON_INSTALL_DIR" "UV_PYTHON=$UV_PYTHON" >> "$GITHUB_ENV"
+      - name: Probe requested Python
+        if: ${{ inputs.setup_uv }}
+        shell: bash
+        run: uv run --no-project python -c "import sys; print(sys.version)"
+      - name: Authenticate installation
+        if: ${{ inputs.install_command != '' }}
+        id: install_auth
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77
+        with:
+          workload_identity_provider: ${{ inputs.gcp_workload_identity_provider }}
+          service_account: ${{ inputs.gcp_service_account }}
+          token_format: access_token
+          create_credentials_file: false
+          export_environment_variables: false
+      - name: Install dependencies
+        if: ${{ inputs.install_command != '' }}
+        shell: bash
+        env:
+          INSTALL_COMMAND: ${{ inputs.install_command }}
+          INSTALL_TOKEN_ENV: ${{ inputs.install_token_env }}
+          INSTALL_ACCESS_TOKEN: ${{ steps.install_auth.outputs.access_token }}
+        run: |
+          if [[ ! "$INSTALL_TOKEN_ENV" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
+            echo 'install_token_env must be a shell environment variable name' >&2
+            exit 1
+          fi
+          env "$INSTALL_TOKEN_ENV=$INSTALL_ACCESS_TOKEN" bash --noprofile --norc -eo pipefail -c "$INSTALL_COMMAND"
+      - name: Run full verification
+        id: command
+        shell: bash
+        env:
+          VERIFY_COMMAND: ${{ inputs.command }}
+        run: bash --noprofile --norc -eo pipefail -c "$VERIFY_COMMAND"
   evidence:
-    needs: [resolve, verify]
-    if: ${{ always() && !cancelled() && needs.resolve.result == 'success' && contains(fromJSON('["success", "failure"]'), needs.verify.result) }}
+    needs: [resolve, verify, verify_install]
+    if: ${{ always() && !cancelled() && needs.resolve.result == 'success' && ((inputs.install_command == '' && contains(fromJSON('["success", "failure"]'), needs.verify.result)) || (inputs.install_command != '' && contains(fromJSON('["success", "failure"]'), needs.verify_install.result))) }}
     runs-on: ubuntu-latest
     permissions:
       checks: write
@@ -130,7 +217,7 @@ jobs:
           VERIFY_SCOPE: ${{ inputs.scope }}
           VERIFIED_HEAD: ${{ needs.resolve.outputs.head_sha }}
           VERIFIED_PR: ${{ needs.resolve.outputs.pull_request }}
-          VERIFY_OUTCOME: ${{ needs.verify.result }}
+          VERIFY_OUTCOME: ${{ inputs.install_command == '' && needs.verify.result || needs.verify_install.result }}
         with:
           script: |
             const fs = require('fs');

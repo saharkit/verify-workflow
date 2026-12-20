@@ -36,6 +36,28 @@ When enabled, the job explicitly allows Python downloads, installs the interpret
 under `runner.temp/uv-python`, and exports `UV_PYTHON_DOWNLOADS`,
 `UV_PYTHON_INSTALL_DIR`, and `UV_PYTHON` for the verification command. A probe
 prints the selected interpreter's version before verification runs.
+`install_command` optionally runs a bash installation command after Python setup
+and before verification. When empty (the default), authentication and installation
+are skipped and the `verify` execution job retains only `contents: read`.
+When set, the mutually exclusive `verify_install` execution job runs instead; supply `gcp_workload_identity_provider` and
+`gcp_service_account` (strings defaulting to empty) and grant `id-token: write`
+in the caller. The pinned Google auth action uses Workload Identity Federation
+to mint an access token without creating a credentials file or exporting Google
+environment variables. `install_token_env` defaults to `INSTALL_TOKEN` and must
+be a shell environment variable name. Only the install step receives the token
+under that name; it is not written to `GITHUB_ENV`. For example:
+
+```yaml
+      gcp_workload_identity_provider: projects/123/locations/global/workloadIdentityPools/pool/providers/github
+      gcp_service_account: installer@example.iam.gserviceaccount.com
+      install_token_env: UV_INDEX_PRIVATE_PASSWORD
+      install_command: uv sync --frozen
+```
+
+The caller selects the provider, account, and command; configure the GCP trust
+policy to authorize only intended callers and reviewed code. Installation failure
+fails verification and prevents the verification command from running.
+
 The command runs against the exact PR head, including for draft PRs, with a
 60-minute job limit. The command is intentionally executable caller input.
 
@@ -46,7 +68,11 @@ A failed command still produces evidence and a failing fixed check named
 `verify`; the execution job remains failed. Setup/cancellation/infrastructure failures do not
 promise a verdict. Require the workflow job as well as the fixed check.
 
-The execution job has only read permission and no OIDC permission. A separate
+Only the authenticated execution path has `id-token: write`; the default execution
+path has only `contents: read`, even when the caller grants OIDC for evidence.
+Evidence uses the selected execution job result, including failures; the skipped
+path does not suppress publication. The caller still grants OIDC and attestation
+permissions for the separate evidence job. A separate
 GitHub-hosted evidence job never checks out or executes PR code. It constructs
 metadata from a separate read-only PR-association job and takes the result from the completed execution job,
 without consuming execution-job files or outputs. Checkout uses the validated
