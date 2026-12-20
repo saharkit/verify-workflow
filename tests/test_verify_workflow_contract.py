@@ -24,11 +24,22 @@ def test_reusable_protocol_contract():
     assert checkout['with']['persist-credentials'] is False
     command = next(step for step in steps if step.get('id') == 'command')
     assert 'continue-on-error' not in command
-    assert job['permissions'] == {'contents': 'read', 'id-token': 'write'}
+    assert job['permissions'] == {'contents': 'read'}
+    assert job['if'] == "${{ inputs.install_command == '' }}"
+    authenticated = workflow['jobs']['verify_install']
+    assert authenticated['if'] == "${{ inputs.install_command != '' }}"
+    assert authenticated['permissions'] == {'contents': 'read', 'id-token': 'write'}
+    assert authenticated['needs'] == job['needs'] == 'resolve'
+    assert authenticated['runs-on'] == job['runs-on']
+    assert authenticated['container'] == job['container']
+    assert authenticated['timeout-minutes'] == job['timeout-minutes'] == 60
+    assert [step for step in authenticated['steps'] if step.get('name') not in
+            ('Authenticate installation', 'Install dependencies')] == steps
+    assert not any(step.get('id') == 'install_auth' for step in steps)
     assert '$VERIFY_COMMAND' in command['run']
     assert 'inputs.command' not in command['run']
     evidence = workflow['jobs']['evidence']
-    assert evidence['needs'] == ['resolve', 'verify']
+    assert evidence['needs'] == ['resolve', 'verify', 'verify_install']
     assert evidence['runs-on'] == 'ubuntu-latest'
     assert evidence['permissions'] == {'checks': 'write', 'id-token': 'write', 'attestations': 'write'}
     assert 'always()' in evidence['if']
@@ -36,7 +47,11 @@ def test_reusable_protocol_contract():
     assert all('run' not in step for step in steps)
     assert not any('checkout' in step.get('uses', '') for step in steps)
     verdict = next(step for step in steps if step.get('id') == 'verdict')
-    assert verdict['env']['VERIFY_OUTCOME'] == '${{ needs.verify.result }}'
+    assert verdict['env']['VERIFY_OUTCOME'] == "${{ inputs.install_command == '' && needs.verify.result || needs.verify_install.result }}"
+    assert "inputs.install_command == '' &&" in evidence['if']
+    assert "inputs.install_command != '' &&" in evidence['if']
+    for execution in ('verify', 'verify_install'):
+        assert f"contains(fromJSON('[\"success\", \"failure\"]'), needs.{execution}.result)" in evidence['if']
     for field in ('repository:', 'pull_request:', 'head_sha:', 'command_sha256:', 'scope:', 'result,'):
         assert field in verdict['with']['script']
     assert any(step.get('uses') == 'actions/attest@v4' and step['with']['subject-path'] == '${{ steps.verdict.outputs.path }}' for step in steps)
@@ -45,8 +60,13 @@ def test_reusable_protocol_contract():
     assert 'conclusion: verdict.result' in check['with']['script']
 
 
-def test_optional_uv_python_setup_contract():
-    """Catch enabled-by-default, unpinned, misplaced, or unwired setup (L2)."""
+@pytest.mark.parametrize('execution', ['verify', 'verify_install'])
+def test_optional_uv_python_setup_contract(execution):
+    """Catch enabled-by-default, unpinned, misplaced, or unwired setup (L2).
+
+    Args:
+        execution: Execution job under test.
+    """
     workflow = yaml.safe_load((ROOT / '.github/workflows/verify.yml').read_text())
     inputs = workflow[True]['workflow_call']['inputs']
     assert inputs['setup_uv']['type'] == 'boolean'
@@ -55,7 +75,7 @@ def test_optional_uv_python_setup_contract():
     assert inputs['python_version']['default'] == ''
     assert not inputs['setup_uv'].get('required', False)
     assert not inputs['python_version'].get('required', False)
-    steps = workflow['jobs']['verify']['steps']
+    steps = workflow['jobs'][execution]['steps']
     setup, = [step for step in steps if step.get('uses', '').startswith('astral-sh/setup-uv@')]
     assert setup['uses'] == 'astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951'
     assert setup['if'] == '${{ inputs.setup_uv }}'
@@ -95,17 +115,19 @@ def test_self_test_identity_and_draft_composition():
     assert 'draft ==' not in text and '!github.event.pull_request.draft' not in text
 
 
+@pytest.mark.parametrize('execution_name', ['verify', 'verify_install'])
 @pytest.mark.parametrize('exit_code,result', [(1, 'failure'), (0, 'success')])
-def test_failed_command_publishes_failure_evidence(tmp_path, exit_code, result):
+def test_failed_command_publishes_failure_evidence(tmp_path, exit_code, result, execution_name):
     """Exercise success and failure verdicts and check publication without GitHub.
 
     Args:
+        execution_name: Execution job under test.
         tmp_path: Temporary evidence directory.
         exit_code: Verification command exit status.
         result: Expected verdict conclusion.
     """
     workflow = yaml.safe_load((ROOT / '.github/workflows/verify.yml').read_text())
-    execution = workflow['jobs']['verify']
+    execution = workflow['jobs'][execution_name]
     command = next(step for step in execution['steps'] if step.get('id') == 'command')
     failed = subprocess.run(['/bin/bash', '-c', command['run']], timeout=10,
                             env={**os.environ, 'VERIFY_COMMAND': f'exit {exit_code}'}, check=False)
@@ -230,7 +252,7 @@ def test_optional_authenticated_install_contract():
         assert inputs[name]['type'] == 'string'
         assert inputs[name]['default'] == ('INSTALL_TOKEN' if name == 'install_token_env' else '')
         assert not inputs[name].get('required', False)
-    steps = workflow['jobs']['verify']['steps']
+    steps = workflow['jobs']['verify_install']['steps']
     auth = next(step for step in steps if step.get('id') == 'install_auth')
     install = next(step for step in steps if step.get('name') == 'Install dependencies')
     command = next(step for step in steps if step.get('id') == 'command')
@@ -268,7 +290,7 @@ def test_install_command_token_environment(variable, command, expected):
         expected: Expected command status.
     """
     workflow = yaml.safe_load((ROOT / '.github/workflows/verify.yml').read_text())
-    install = next(step for step in workflow['jobs']['verify']['steps'] if step.get('name') == 'Install dependencies')
+    install = next(step for step in workflow['jobs']['verify_install']['steps'] if step.get('name') == 'Install dependencies')
     completed = subprocess.run(['/bin/bash', '-c', install['run']], capture_output=True,
                                check=False, timeout=10, env={
         'PATH': os.environ['PATH'], 'INSTALL_TOKEN_ENV': variable,

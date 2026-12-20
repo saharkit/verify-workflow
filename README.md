@@ -38,7 +38,8 @@ under `runner.temp/uv-python`, and exports `UV_PYTHON_DOWNLOADS`,
 prints the selected interpreter's version before verification runs.
 `install_command` optionally runs a bash installation command after Python setup
 and before verification. When empty (the default), authentication and installation
-are skipped. When set, supply `gcp_workload_identity_provider` and
+are skipped and the `verify` execution job retains only `contents: read`.
+When set, the mutually exclusive `verify_install` execution job runs instead; supply `gcp_workload_identity_provider` and
 `gcp_service_account` (strings defaulting to empty) and grant `id-token: write`
 in the caller. The pinned Google auth action uses Workload Identity Federation
 to mint an access token without creating a credentials file or exporting Google
@@ -67,7 +68,11 @@ A failed command still produces evidence and a failing fixed check named
 `verify`; the execution job remains failed. Setup/cancellation/infrastructure failures do not
 promise a verdict. Require the workflow job as well as the fixed check.
 
-The execution job has contents read and OIDC write permission. A separate
+Only the authenticated execution path has `id-token: write`; the default execution
+path has only `contents: read`, even when the caller grants OIDC for evidence.
+Evidence uses the selected execution job result, including failures; the skipped
+path does not suppress publication. The caller still grants OIDC and attestation
+permissions for the separate evidence job. A separate
 GitHub-hosted evidence job never checks out or executes PR code. It constructs
 metadata from a separate read-only PR-association job and takes the result from the completed execution job,
 without consuming execution-job files or outputs. Checkout uses the validated
