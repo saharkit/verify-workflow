@@ -32,6 +32,10 @@ optional string (default empty), passed to setup-uv's `python-version` input
 when `setup_uv` is enabled. For example, pass `setup_uv: true` and
 `python_version: "3.14"` to install uv and Python 3.14. With neither input,
 the setup step is skipped; `python_version` alone does not enable setup.
+When enabled, the job explicitly allows Python downloads, installs the interpreter
+under `runner.temp/uv-python`, and exports `UV_PYTHON_DOWNLOADS`,
+`UV_PYTHON_INSTALL_DIR`, and `UV_PYTHON` for the verification command. A probe
+prints the selected interpreter's version before verification runs.
 The command runs against the exact PR head, including for draft PRs, with a
 60-minute job limit. The command is intentionally executable caller input.
 
