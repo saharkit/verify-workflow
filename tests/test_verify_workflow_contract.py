@@ -62,7 +62,21 @@ def test_optional_uv_python_setup_contract():
     assert setup['with']['python-version'] == '${{ inputs.python_version }}'
     identity = next(step for step in steps if step.get('name') == 'Assert checkout identity')
     command = next(step for step in steps if step.get('id') == 'command')
-    assert steps.index(identity) < steps.index(setup) < steps.index(command)
+    install = next(step for step in steps if step.get('name') == 'Install requested Python')
+    probe = next(step for step in steps if step.get('name') == 'Probe requested Python')
+    assert steps.index(identity) < steps.index(setup) < steps.index(install) < steps.index(probe) < steps.index(command)
+    assert install['if'] == probe['if'] == '${{ inputs.setup_uv }}'
+    assert install['shell'] == probe['shell'] == 'bash'
+    assert install['env'] == {
+        'UV_PYTHON_DOWNLOADS': 'automatic',
+        'UV_PYTHON_INSTALL_DIR': '${{ runner.temp }}/uv-python',
+        'UV_PYTHON': '${{ inputs.python_version }}',
+    }
+    assert 'uv python install "$UV_PYTHON"' in install['run']
+    for variable in install['env']:
+        assert f'"{variable}=${variable}"' in install['run']
+    assert '>> "$GITHUB_ENV"' in install['run']
+    assert probe['run'] == 'uv run --no-project python -c "import sys; print(sys.version)"'
 
 
 def test_self_test_identity_and_draft_composition():
