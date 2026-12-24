@@ -297,3 +297,17 @@ def test_install_command_token_environment(variable, command, expected):
         'INSTALL_ACCESS_TOKEN': 'sample', 'INSTALL_COMMAND': command,
     })
     assert completed.returncode == expected, completed.stderr
+
+
+def test_verification_steps_receive_the_pull_request_base():
+    workflow = yaml.safe_load((ROOT / '.github/workflows/verify.yml').read_text())
+    jobs = workflow['jobs']
+    assert jobs['resolve']['outputs']['base_sha'] == '${{ steps.head.outputs.base_sha }}'
+    assert "core.setOutput('base_sha', matches[0].base.sha);" in jobs['resolve']['steps'][0]['with']['script']
+    for name in ('verify', 'verify_install'):
+        steps = jobs[name]['steps']
+        checkout = next(step for step in steps if step.get('uses', '').startswith('actions/checkout@'))
+        assert checkout['with']['fetch-depth'] == 0
+        assert checkout['with']['persist-credentials'] is False
+        command = next(step for step in steps if step.get('id') == 'command')
+        assert command['env']['CI_BASE_SHA'] == '${{ needs.resolve.outputs.base_sha }}'
