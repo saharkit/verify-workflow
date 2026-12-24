@@ -179,7 +179,7 @@ const context = {repo: {owner: 'owner', repo: 'repo'}, runId: 123,
     assert caller['jobs']['inspect']['needs'] == 'verify'
 
 
-@pytest.mark.parametrize('case', ['open', 'draft', 'foreign', 'stale', 'malformed'])
+@pytest.mark.parametrize('case', ['open', 'draft', 'foreign', 'stale', 'malformed', 'retargeted', 'malformed-base'])
 def test_dispatch_head_binding(tmp_path, case):
     """Catch dispatch payload dependence or verification of an unassociated head (L3).
 
@@ -208,9 +208,12 @@ const sha = 'a'.repeat(40);
 const scenario = process.env.CASE;
 process.env.REQUESTED_HEAD = scenario === 'malformed' ? 'main' : sha;
 const pr = {number: 7, state: 'open', draft: scenario === 'draft',
-  base: {repo: {full_name: scenario === 'foreign' ? 'other/repo' : 'owner/repo'}},
+  base: {repo: {full_name: scenario === 'foreign' ? 'other/repo' : 'owner/repo'},
+    ref: scenario === 'retargeted' ? 'feature' : 'main',
+    sha: scenario === 'malformed-base' ? 'main' : 'c'.repeat(40)},
   head: {sha: scenario === 'stale' ? 'b'.repeat(40) : sha}};
-const github = {rest: {repos: {listPullRequestsAssociatedWithCommit: {}}},
+const github = {rest: {repos: {listPullRequestsAssociatedWithCommit: {},
+    get: async args => ({data: {default_branch: 'main', full_name: `${args.owner}/${args.repo}`}})}},
   paginate: async (_, args) => {
     assert.equal(args.commit_sha, sha);
     assert.equal(args.owner, 'owner');
@@ -227,6 +230,7 @@ const github = {rest: {repos: {listPullRequestsAssociatedWithCommit: {}}},
   }
   assert(!refused, 'open and draft PR heads must resolve');
   assert.equal(outputs.head_sha, sha);
+  assert.equal(outputs.base_sha, 'c'.repeat(40));
   process.env.VERIFIED_HEAD = outputs.head_sha;
   process.env.VERIFIED_PR = outputs.pull_request;
   await (async () => {VERDICT})();
@@ -297,3 +301,32 @@ def test_install_command_token_environment(variable, command, expected):
         'INSTALL_ACCESS_TOKEN': 'sample', 'INSTALL_COMMAND': command,
     })
     assert completed.returncode == expected, completed.stderr
+
+
+def test_verification_steps_receive_the_pull_request_base():
+    workflow = yaml.safe_load((ROOT / '.github/workflows/verify.yml').read_text())
+    jobs = workflow['jobs']
+    assert jobs['resolve']['outputs']['base_sha'] == '${{ steps.head.outputs.base_sha }}'
+    assert "core.setOutput('base_sha', base);" in jobs['resolve']['steps'][0]['with']['script']
+    for name in ('verify', 'verify_install'):
+        steps = jobs[name]['steps']
+        checkout = next(step for step in steps if step.get('uses', '').startswith('actions/checkout@'))
+        assert checkout['with']['fetch-depth'] == 0
+        assert checkout['with']['persist-credentials'] is False
+        command = next(step for step in steps if step.get('id') == 'command')
+        assert command['env']['CI_BASE_SHA'] == '${{ needs.resolve.outputs.base_sha }}'
+
+
+def test_the_base_is_pinned_to_the_default_branch_and_asserted_before_verification():
+    workflow = yaml.safe_load((ROOT / '.github/workflows/verify.yml').read_text())
+    jobs = workflow['jobs']
+    script = jobs['resolve']['steps'][0]['with']['script']
+    assert 'matches[0].base.ref !== repository.data.default_branch' in script
+    assert "/^[0-9a-f]{40}$/.test(base)" in script
+    for name in ('verify', 'verify_install'):
+        steps = jobs[name]['steps']
+        names = [step.get('name') for step in steps]
+        assert names.index('Assert base identity') < names.index('Run full verification')
+        guard = steps[names.index('Assert base identity')]
+        assert guard['env']['EXPECTED_BASE'] == '${{ needs.resolve.outputs.base_sha }}'
+        assert 'git cat-file -e "$EXPECTED_BASE^{commit}"' in guard['run']

@@ -61,6 +61,7 @@ jobs:
     outputs:
       head_sha: ${{ steps.head.outputs.head_sha }}
       pull_request: ${{ steps.head.outputs.pull_request }}
+      base_sha: ${{ steps.head.outputs.base_sha }}
     steps:
       - name: Validate requested PR head
         id: head
@@ -82,8 +83,19 @@ jobs:
             if (matches.length !== 1) {
               throw new Error('head_sha must identify exactly one open PR head in the caller repository');
             }
+            // The base feeds the caller's diff, so it must not be author-chosen: only a PR into the default branch
+            // is verified, and its base must be an immutable commit id like the head.
+            const repository = await github.rest.repos.get(context.repo);
+            if (matches[0].base.ref !== repository.data.default_branch) {
+              throw new Error('the PR must target the default branch');
+            }
+            const base = matches[0].base.sha.toLowerCase();
+            if (!/^[0-9a-f]{40}$/.test(base)) {
+              throw new Error('base_sha must be an immutable 40-hex SHA');
+            }
             core.setOutput('head_sha', sha);
             core.setOutput('pull_request', matches[0].number);
+            core.setOutput('base_sha', base);
   verify:
     needs: resolve
     if: ${{ inputs.install_command == '' }}
@@ -96,12 +108,22 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.resolve.outputs.head_sha }}
+          # The caller's command may diff against the PR base (affected-set selection, worktree guards); a
+          # depth-1 checkout holds no base object and a later fetch has no credential, so take full history.
+          fetch-depth: 0
           persist-credentials: false
       - name: Assert checkout identity
         shell: bash
         env:
           EXPECTED_HEAD: ${{ needs.resolve.outputs.head_sha }}
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+      - name: Assert base identity
+        shell: bash
+        env:
+          EXPECTED_BASE: ${{ needs.resolve.outputs.base_sha }}
+        run: |
+          [[ "$EXPECTED_BASE" =~ ^[0-9a-f]{40}$ ]]
+          git cat-file -e "$EXPECTED_BASE^{commit}"
       - name: Set up uv and Python
         if: ${{ inputs.setup_uv }}
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
@@ -128,6 +150,7 @@ jobs:
         shell: bash
         env:
           VERIFY_COMMAND: ${{ inputs.command }}
+          CI_BASE_SHA: ${{ needs.resolve.outputs.base_sha }}
         run: bash --noprofile --norc -eo pipefail -c "$VERIFY_COMMAND"
   verify_install:
     needs: resolve
@@ -142,12 +165,22 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.resolve.outputs.head_sha }}
+          # The caller's command may diff against the PR base (affected-set selection, worktree guards); a
+          # depth-1 checkout holds no base object and a later fetch has no credential, so take full history.
+          fetch-depth: 0
           persist-credentials: false
       - name: Assert checkout identity
         shell: bash
         env:
           EXPECTED_HEAD: ${{ needs.resolve.outputs.head_sha }}
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+      - name: Assert base identity
+        shell: bash
+        env:
+          EXPECTED_BASE: ${{ needs.resolve.outputs.base_sha }}
+        run: |
+          [[ "$EXPECTED_BASE" =~ ^[0-9a-f]{40}$ ]]
+          git cat-file -e "$EXPECTED_BASE^{commit}"
       - name: Set up uv and Python
         if: ${{ inputs.setup_uv }}
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
@@ -197,6 +230,7 @@ jobs:
         shell: bash
         env:
           VERIFY_COMMAND: ${{ inputs.command }}
+          CI_BASE_SHA: ${{ needs.resolve.outputs.base_sha }}
         run: bash --noprofile --norc -eo pipefail -c "$VERIFY_COMMAND"
   evidence:
     needs: [resolve, verify, verify_install]
