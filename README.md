@@ -23,6 +23,15 @@ jobs:
 Inputs: required `head_sha` is an immutable 40-hex SHA identifying exactly one
 open PR head in the caller repository (drafts included). Unassociated, stale,
 closed and ambiguous heads are refused before checkout or verification.
+The PR must target the repository's default branch; a PR into any other branch
+is refused, so its base cannot be chosen by retargeting. The checkout carries
+full history (`fetch-depth: 0`), and the verification command receives
+`CI_BASE_SHA`: the 40-hex PR base SHA GitHub reports for that PR, which is the
+default-branch commit the PR was last compared against, not the merge base. A
+command that needs the merge base computes it with
+`git merge-base "$CI_BASE_SHA" HEAD`. The base is asserted present in the
+checkout before the command runs. The attested verdict does not record the
+base: its schema is version 1 and consumers decode its fields exactly.
 `runner` is a Linux runner label; `container` is an optional image;
 `command` is a bash command; `scope` is a caller-defined string. Runners need
 bash and the prerequisites for JavaScript actions; containers must provide them.
